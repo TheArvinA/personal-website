@@ -78,6 +78,61 @@ export const STEER_LOCK_GRACE_MS = 240;
  *  ignored, so the focused project doesn't flip away mid-travel. */
 export const ZONE_SWITCH_DWELL_MS = 260;
 
+// --- Touch: drag-to-rotate (Phase 6) ----------------------------------------
+// Touch has no hover, so the desktop rate-based steering (cursor distance from
+// centre → angular velocity) has no equivalent. Instead touch uses DIRECT
+// MANIPULATION: the head's surface follows the finger, which is the standard
+// idiom for spinning a 3D object and reads instantly without instruction.
+
+/** Yaw radians per px of horizontal drag. At ~0.011 a comfortable 200px swipe
+ *  turns the head ~126°, comfortably more than the 90° between adjacent zones,
+ *  so one swipe always reaches the next project. */
+export const DRAG_YAW_PER_PX = 0.011;
+/** Pitch radians per px of vertical drag — deliberately much less sensitive
+ *  than yaw (and still clamped to PITCH_LIMIT) because vertical finger travel
+ *  mostly means "scroll", so tilt should feel like a light garnish. */
+export const DRAG_PITCH_PER_PX = 0.004;
+/** Movement (px) before an undecided touch gesture commits to an axis. Below
+ *  this the gesture is ambiguous and the page keeps its default scroll. */
+export const DRAG_AXIS_THRESHOLD_PX = 8;
+/** A committed horizontal drag must be at least this much more horizontal than
+ *  vertical (ratio) to claim the gesture from the page's vertical scroll. */
+export const DRAG_AXIS_RATIO = 1.2;
+/** Flick inertia decay time-constant (s) after the finger lifts. Short enough
+ *  that the head settles quickly (the panel waits for it) but long enough that
+ *  a flick feels like it carries. */
+export const DRAG_INERTIA_TAU = 0.42;
+/** Below this |yaw velocity| (rad/s) the inertia spin is snapped to zero. */
+export const DRAG_INERTIA_MIN = 0.02;
+/** Max |yaw velocity| (rad/s) a flick can impart, so a fast swipe can't send
+ *  the head into an uncontrollable spin. */
+export const DRAG_VEL_MAX = 6;
+/** Total finger travel (px) and duration (ms) under which a touch counts as a
+ *  TAP rather than a drag. */
+export const TAP_MAX_MOVE_PX = 10;
+export const TAP_MAX_DURATION_MS = 350;
+
+// --- Touch: front-facing zone resolve (Phase 6) -----------------------------
+// On touch the "hover" signal is replaced by which zone is turned toward the
+// viewer, so spinning the head is what surfaces projects.
+
+/** A zone must face the camera at least this much to claim focus on touch.
+ *  Higher than FACING_MIN so the panel only opens for a zone that is squarely
+ *  presented, not one just peeking around the side of the head. */
+export const TOUCH_FACING_MIN = 0.42;
+/** A challenger zone must beat the currently-focused zone's facing by this
+ *  margin before focus switches — hysteresis that stops the panel flickering
+ *  between two zones when the head is parked between them. */
+export const TOUCH_FACING_HYSTERESIS = 0.12;
+/** Above this |yaw speed| (rad/s) the head counts as "spinning": zones still
+ *  glow as they pass, but the panel stays closed so it isn't strobing content
+ *  during a flick. It opens once the head settles below this. */
+export const TOUCH_SETTLE_SPEED = 0.9;
+/** The front zone must hold focus this long (ms) after settling before the
+ *  panel commits, so a head drifting to a stop doesn't open one panel and then
+ *  immediately swap to its neighbour. */
+export const TOUCH_ZONE_SETTLE_MS = 140;
+
 // --- Hover hit-test (§4.3) --------------------------------------------------
 
 /** A zone whose view-space facing z is below this is un-hoverable (back-facing). */
@@ -173,6 +228,17 @@ export const ORBIT_TERM_MAX = 6;
 export const ORBIT_RING_RADIUS_FACTOR = 1.35;
 export const ORBIT_RING_RADIUS_MIN = 90;
 export const ORBIT_RING_RADIUS_MAX = 150;
+/** Mobile ring bounds. The desktop 90–150px ring is most of a 390px viewport,
+ *  so labels would sit off-screen or on top of the panel; these keep the ring
+ *  inside the head's silhouette on a phone. Also fewer terms, since six chips
+ *  cannot be legible around a phone-sized head. */
+export const ORBIT_RING_RADIUS_MIN_MOBILE = 62;
+export const ORBIT_RING_RADIUS_MAX_MOBILE = 96;
+export const ORBIT_TERM_MAX_MOBILE = 4;
+/** Repulsion is a cursor-proximity effect with no touch equivalent, so on
+ *  mobile the labels just do their gentle float. Scale the float down to match
+ *  the smaller ring. */
+export const ORBIT_FLOAT_AMP_MOBILE = 10;
 /** Vertical-bob frequency (rad/s) applied per label on top of the ring spin. */
 export const ORBIT_BOB_FREQ = 0.8;
 /** Base opacity the labels reach at full zone glow. */

@@ -3,49 +3,33 @@
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { useSectionObserver } from "@/hooks/useSectionObserver";
+import { useInteractionStore } from "@/lib/interactionStore";
+import { detectTier, isCoarsePointer, type DeviceTier } from "@/lib/deviceTier";
 
 // Load the WebGL canvas client-side only (Three.js has no SSR).
 const HeadCanvas = dynamic(() => import("./HeadCanvas"), { ssr: false });
 
-function prefersReducedMotion() {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
-
-function webglAvailable() {
-  try {
-    const c = document.createElement("canvas");
-    return !!(
-      window.WebGLRenderingContext &&
-      (c.getContext("webgl") || c.getContext("experimental-webgl"))
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Fixed, behind-the-DOM 3D layer for the whole site.
- * Decides between the live particle head and a static fallback:
- * fallback when the viewport is small, reduced-motion is on, or WebGL is
- * unavailable — so the site is always fast and never breaks (ticket TA.6).
+ *
+ * Phase 6 (mobile): this used to hard-gate the head off below 768px, which is
+ * why phones only ever saw the gradient. Mobile now renders the real head on a
+ * reduced particle budget (see `deviceTier.ts`); only reduced-motion and
+ * missing-WebGL still fall back to the static gradient.
+ *
+ * The layer also publishes `isTouch` into the interaction store, which is what
+ * switches the explore stage from cursor steering to drag steering.
  */
 export function HeadLayer() {
   // Section tracking runs regardless of render mode so the store stays warm.
   useSectionObserver();
 
-  const [mode, setMode] = useState<"pending" | "3d" | "fallback">("pending");
+  const [tier, setTier] = useState<DeviceTier | "pending">("pending");
 
   useEffect(() => {
     const decide = () => {
-      const small = window.innerWidth < 768;
-      if (small || prefersReducedMotion() || !webglAvailable()) {
-        setMode("fallback");
-      } else {
-        setMode("3d");
-      }
+      setTier(detectTier());
+      useInteractionStore.getState().setIsTouch(isCoarsePointer());
     };
     decide();
     window.addEventListener("resize", decide);
@@ -56,17 +40,22 @@ export function HeadLayer() {
     <div
       aria-hidden
       className="fixed inset-0 -z-10 pointer-events-none"
-      style={{ width: "100vw", height: "100vh" }}
+      // 100svh (not 100vh) so the head is centred in the VISIBLE viewport on
+      // mobile rather than in the taller layout viewport hidden behind the
+      // browser chrome. svh is static, so unlike dvh it never resizes the
+      // drawing buffer mid-scroll as the URL bar collapses. Width is 100% (not
+      // 100vw) so a desktop scrollbar can't push the canvas into overflow.
+      style={{ width: "100%", height: "100svh" }}
     >
-      {mode === "3d" && <HeadCanvas />}
-      {mode === "fallback" && <StaticFallback />}
+      {(tier === "desktop" || tier === "mobile") && <HeadCanvas tier={tier} />}
+      {tier === "fallback" && <StaticFallback />}
     </div>
   );
 }
 
 /**
- * Placeholder static background. Replace with an exported 3/4 particle-head
- * PNG at /head-fallback.png once the scene is dialed in (ticket TA.6):
+ * Static background for reduced-motion / no-WebGL. Replace with an exported 3/4
+ * particle-head PNG at /head-fallback.png once the scene is dialed in:
  *   <img src="/head-fallback.png" alt="" className="h-full w-full object-cover opacity-70" />
  */
 function StaticFallback() {

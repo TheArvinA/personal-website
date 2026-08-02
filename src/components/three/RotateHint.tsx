@@ -122,7 +122,8 @@ export function RotateHint() {
     const u = material.uniforms;
     u.uTime.value += dt;
 
-    const { exploreWeight, cursor } = useInteractionStore.getState();
+    const { exploreWeight, cursor, isTouch, hasTouchInteracted } =
+      useInteractionStore.getState();
 
     if (exploreWeight < EXPLORE_INERT_THRESHOLD) {
       // Outside Work — hidden and re-armed for next entry.
@@ -130,6 +131,11 @@ export function RotateHint() {
       moveAccum.current = 0;
       prevCursor.current.x = cursor.x;
       prevCursor.current.y = cursor.y;
+    } else if (isTouch) {
+      // Touch has no cursor travel to accumulate — the store's cursor never
+      // moves there, so the distance rule would leave the chevrons pulsing
+      // forever. The first drag or tap is the equivalent signal.
+      if (hasTouchInteracted) dismissed.current = true;
     } else {
       const dx = cursor.x - prevCursor.current.x;
       const dy = cursor.y - prevCursor.current.y;

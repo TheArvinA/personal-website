@@ -18,14 +18,20 @@ import {
   PITCH_LIMIT,
   IDLE_SPIN_RATE,
   IDLE_SPIN_RAMP_TAU,
+  DRAG_YAW_PER_PX,
+  DRAG_PITCH_PER_PX,
+  DRAG_INERTIA_TAU,
+  DRAG_INERTIA_MIN,
+  DRAG_VEL_MAX,
 } from "@/lib/interactionTuning";
+import { budgetFor, type DeviceTier, type ParticleBudget } from "@/lib/deviceTier";
 
 const MODEL_URL = "/head.glb";
-const COUNT = 20000; // always-visible base particles (user-tuned look)
-const EXTRA_POOL = 165000; // additional uniform samples, filtered down to the zones
 const TARGET_SIZE = 1.8; // largest bbox dimension maps to this many world units
-// base (20000) + kept extras => matches the old 60000 density inside a zone,
-// while the rest of the head stays at the base 20000 look.
+// Particle counts are tier-driven (see deviceTier.ts). On desktop, base (20000)
+// + kept extras => matches the old 60000 density inside a zone, while the rest
+// of the head stays at the base 20000 look. Mobile scales both by the same
+// factor so the density ratio — and therefore the zone "pop" — is preserved.
 
 // Hard cap on shader per-zone alpha slots. Matches `#define MAX_ZONES` in the
 // vertex shader and the plan's MAX_ZONES (§1.5). The uniform array is always
@@ -96,7 +102,12 @@ function steerCurve(n: number): number {
   return Math.sign(n) * Math.pow(t, STEER_EXP);
 }
 
-function buildFromScene(scene: THREE.Object3D): THREE.BufferGeometry | null {
+function buildFromScene(
+  scene: THREE.Object3D,
+  budget: ParticleBudget
+): THREE.BufferGeometry | null {
+  const COUNT = budget.count;
+  const EXTRA_POOL = budget.pool;
   scene.updateWorldMatrix(true, true);
 
   let mesh: THREE.Mesh | null = null;
@@ -259,9 +270,14 @@ const FRAG = /* glsl */ `
   }
 `;
 
-export function ParticleHead() {
+export function ParticleHead({ tier = "desktop" }: { tier?: DeviceTier }) {
+  const budget = budgetFor(tier);
   const pointsRef = useRef<THREE.Points>(null);
   const entrance = useRef(0);
+  // Flick inertia (touch): yaw velocity in rad/s carried after the finger lifts.
+  const dragVel = useRef(0);
+  // Previous frame's yaw, so we can publish the head's actual angular speed.
+  const prevYaw = useRef<number | null>(null);
 
   // Explore-mode animation state (persist across frames, no re-render).
   const exploreWeight = useRef(0);
@@ -290,7 +306,7 @@ export function ParticleHead() {
   const debugTargets = useMemo(() => new Array(ZONE_COUNT).fill(0) as number[], []);
 
   const { scene } = useGLTF(MODEL_URL);
-  const geometry = useMemo(() => buildFromScene(scene), [scene]);
+  const geometry = useMemo(() => buildFromScene(scene, budget), [scene, budget]);
 
   const material = useMemo(
     () =>
@@ -304,13 +320,13 @@ export function ParticleHead() {
           uTime: { value: 0 },
           uEntrance: { value: 0 },
           uZoneAlpha: { value: new Float32Array(MAX_ZONES) },
-          uSize: { value: 2.4 },
+          uSize: { value: budget.pointSize },
           uOpacity: { value: 0.72 },
           uColorA: { value: new THREE.Color("#6792b1") },
           uColorB: { value: new THREE.Color("#739abe") },
         },
       }),
-    []
+    [budget]
   );
 
   useFrame((_, delta) => {
@@ -329,8 +345,16 @@ export function ParticleHead() {
     // the mouse steers it and rejoins scroll seamlessly in either direction.
     const { zoneAlphas, rotationProgress } = useScrollStore.getState();
     const interaction = useInteractionStore.getState();
-    const { exploreTarget, cursor, stageRect, activeZone, hoverLock, idleActive } =
-      interaction;
+    const {
+      exploreTarget,
+      cursor,
+      stageRect,
+      activeZone,
+      hoverLock,
+      idleActive,
+      isTouch,
+      drag,
+    } = interaction;
     // Freeze head rotation while a zone is focused (panel up) or the cursor is
     // over the panel, so the user can travel to the panel and click without the
     // head steering away to a different zone. Steering resumes once the cursor
@@ -340,7 +364,14 @@ export function ParticleHead() {
     // idle zone (for Phase 4) with `idleActive` true, but idle must NOT freeze
     // steering — the turntable spins and any input hands straight back to the
     // user. So exclude the idle-owned activeZone from the freeze.
-    const steerFrozen = hoverLock || (activeZone >= 0 && !idleActive);
+    //
+    // Touch never freezes. On touch the front-facing zone is active almost all
+    // the time by design (that IS the selection mechanism), so applying the
+    // desktop freeze would lock the head after the first zone opened and make
+    // the whole surface undraggable. There is also no cursor to "travel to the
+    // panel" with, which is the only thing the freeze exists to protect.
+    const steerFrozen =
+      !isTouch && (hoverLock || (activeZone >= 0 && !idleActive));
 
     // --- Zone alpha smoothing (per-zone loop over the uniform array) ---------
     // The glow's ALPHA SOURCE is scrollStore.zoneAlphas (written by the
@@ -376,6 +407,9 @@ export function ParticleHead() {
     if (exploreWeight.current <= 0) {
       steerYaw.current = 0;
       steerPitch.current = 0;
+      dragVel.current = 0; // drop any flick carried in from the last visit
+      drag.dx = 0; // and any drag that arrived on the frame we disengaged, so
+      drag.dy = 0; // it can't be applied as a jump on the next entry
       // Collapse any whole turns the steering accumulated into rotation.y down to
       // the 2π-equivalent nearest the scroll pose. This is invisible (a multiple
       // of 2π) but means when scroll takes back over, the head returns the SHORT
@@ -401,10 +435,40 @@ export function ParticleHead() {
         idleSpin.current = idleTarget;
       }
       steerYaw.current += idleSpin.current * dt;
-      // Cursor STEERING: distance-from-centre → rotation velocity. Runs
-      // alongside idle so the handback is immediate (idle spin + user steer share
-      // steerYaw). cursor.inside === false → no velocity, head holds its angle.
-      if (!steerFrozen && cursor.inside && stageRect.w > 0 && stageRect.h > 0) {
+
+      if (isTouch) {
+        // TOUCH: direct manipulation. The finger's horizontal travel maps
+        // straight to yaw so the head's surface tracks the finger — the normal
+        // idiom for spinning a 3D object, and legible without instruction.
+        // Sign is positive because +yaw carries the front surface toward screen
+        // right (rotating (0,0,r) by +θ about Y gives x = r·sinθ), i.e. the
+        // surface follows the finger rather than opposing it.
+        if (drag.dx !== 0 || drag.dy !== 0) {
+          const yawDelta = drag.dx * DRAG_YAW_PER_PX;
+          steerYaw.current += yawDelta;
+          steerPitch.current = clamp(
+            steerPitch.current + drag.dy * DRAG_PITCH_PER_PX,
+            -PITCH_LIMIT,
+            PITCH_LIMIT
+          );
+          // Remember the throw velocity for flick inertia once the finger lifts.
+          dragVel.current = clamp(yawDelta / dt, -DRAG_VEL_MAX, DRAG_VEL_MAX);
+          drag.dx = 0;
+          drag.dy = 0;
+        } else if (drag.active) {
+          // Finger down but held still — kill inertia so the head parks exactly
+          // where the user is holding it instead of creeping onward.
+          dragVel.current = 0;
+        } else if (dragVel.current !== 0) {
+          // Finger lifted: coast, decaying exponentially to a stop.
+          steerYaw.current += dragVel.current * dt;
+          dragVel.current *= Math.exp(-dt / DRAG_INERTIA_TAU);
+          if (Math.abs(dragVel.current) < DRAG_INERTIA_MIN) dragVel.current = 0;
+        }
+      } else if (!steerFrozen && cursor.inside && stageRect.w > 0 && stageRect.h > 0) {
+        // Cursor STEERING: distance-from-centre → rotation velocity. Runs
+        // alongside idle so the handback is immediate (idle spin + user steer
+        // share steerYaw). cursor.inside === false → no velocity, head holds.
         const nx = clamp(((cursor.x - stageRect.x) / stageRect.w) * 2 - 1, -1, 1);
         const ny = clamp(((cursor.y - stageRect.y) / stageRect.h) * 2 - 1, -1, 1);
         const yawVel = -steerCurve(nx) * YAW_RATE_MAX; // reversed: cursor left/right
@@ -469,6 +533,19 @@ export function ParticleHead() {
       pts.rotation.x += (pitchTarget - pts.rotation.x) * k;
       pts.position.y += (posYTarget - pts.position.y) * k;
     }
+
+    // --- Publish the head's actual angular speed -----------------------------
+    // Measured from the RENDERED yaw (not the steer accumulator) so it accounts
+    // for pose smoothing and the explore blend. The director uses it to hold the
+    // panel closed while the head is spinning and open it once it settles.
+    // shortestArc keeps a 2π wrap from reading as an enormous spike.
+    if (prevYaw.current === null) {
+      interaction.yawSpeed = 0;
+    } else {
+      interaction.yawSpeed =
+        Math.abs(shortestArc(prevYaw.current, pts.rotation.y)) / Math.max(dt, 1e-4);
+    }
+    prevYaw.current = pts.rotation.y;
 
     // --- ZoneProjector: per-zone screen position + rEdgePx + facing ----------
     // Refresh the world matrix now so projection reflects THIS frame's pose

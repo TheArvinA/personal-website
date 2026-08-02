@@ -7,8 +7,6 @@ import { ZONE_COUNT } from "@/lib/regions";
 import {
   EXPLORE_INERT_THRESHOLD,
   FACING_MIN,
-  HIT_THRESHOLD,
-  HIT_INNER_FACTOR,
   STEER_LOCK_GRACE_MS,
   ZONE_SWITCH_DWELL_MS,
   IDLE_DELAY,
@@ -16,13 +14,12 @@ import {
   IDLE_ALPHA,
   IDLE_FACING_FULL,
   IDLE_CURSOR_MOVE_EPS,
+  TOUCH_FACING_MIN,
+  TOUCH_FACING_HYSTERESIS,
+  TOUCH_SETTLE_SPEED,
+  TOUCH_ZONE_SETTLE_MS,
 } from "@/lib/interactionTuning";
-
-/** GLSL-style smoothstep. */
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
+import { hitTestZone, smoothstep } from "@/lib/zoneHitTest";
 
 /**
  * useInteractionDirector (v1 — plan P1-5).
@@ -72,6 +69,10 @@ export function useInteractionDirector(engaged: boolean): void {
       setZoneAlphas(zeros());
       setActive(-1, "none");
       setIdleActive(false);
+      // Clear a tap-dismissal on leaving so scrolling back into Work shows a
+      // project again. `hasTouchInteracted` deliberately persists — once the
+      // user knows the head is draggable, replaying the idle cue is just noise.
+      useInteractionStore.getState().setTouchDismissed(false);
     };
 
     if (!engaged) {
@@ -90,6 +91,12 @@ export function useInteractionDirector(engaged: boolean): void {
     let lostAt = 0;
     let candidate = -1;
     let candidateSince = 0;
+
+    // Touch-path latch (Phase 6). Separate from the hover latch above because
+    // the selection signal is completely different: facing, not proximity.
+    let touchLatched = -1;
+    let touchCandidate = -1;
+    let touchCandidateSince = 0;
 
     // Idle turntable state (persists across frames):
     //  lastInputAt        — timestamp of the last "activity" (focus held, panel
@@ -112,7 +119,16 @@ export function useInteractionDirector(engaged: boolean): void {
       raf = requestAnimationFrame(tick);
 
       const interaction = useInteractionStore.getState();
-      const { cursor, zoneScreen, exploreWeight, hoverLock } = interaction;
+      const {
+        cursor,
+        zoneScreen,
+        exploreWeight,
+        hoverLock,
+        isTouch,
+        hasTouchInteracted,
+        touchDismissed,
+        yawSpeed,
+      } = interaction;
 
       const now =
         typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -135,26 +151,107 @@ export function useInteractionDirector(engaged: boolean): void {
         setZoneAlphas(zeros());
         setActive(-1, "none");
         setIdleActive(false);
+        touchLatched = -1;
+        touchCandidate = -1;
         return;
       }
 
-      // Hover hit-test — argmax score over front-facing zones.
-      let bestZone = -1;
-      let bestScore = HIT_THRESHOLD; // must exceed the floor to activate
-      if (cursor.inside) {
+      // --- TOUCH resolve (Phase 6) -------------------------------------------
+      // There is no hover on touch, so "which zone is the user looking at" is
+      // answered by FACING instead of cursor proximity: whichever zone has
+      // turned toward the viewer is the selected one. That makes drag-to-rotate
+      // the selection mechanism — spin the head, and the project facing you is
+      // the project you get.
+      //
+      // Before the first drag/tap the idle turntable still runs exactly as on
+      // desktop, so a touch user gets the same discovery cue (zones glowing as
+      // the head turns itself) with the panel closed.
+      if (isTouch) {
+        if (!hasTouchInteracted) {
+          const targets = zeros();
+          let frontZone = -1;
+          let frontFacing = FACING_MIN;
+          for (let i = 0; i < ZONE_COUNT; i++) {
+            const facing = zoneScreen[i].facing;
+            targets[i] = IDLE_ALPHA * smoothstep(FACING_MIN, IDLE_FACING_FULL, facing);
+            if (facing > frontFacing) {
+              frontFacing = facing;
+              frontZone = i;
+            }
+          }
+          setZoneAlphas(targets);
+          setActive(frontZone, "idle");
+          setIdleActive(true); // head auto-turns until the user takes over
+          return;
+        }
+
+        // The user has taken over: no more auto-spin, ever.
+        setIdleActive(false);
+
+        if (touchDismissed) {
+          // Tapped empty space — hide everything until the next drag.
+          touchLatched = -1;
+          touchCandidate = -1;
+          setZoneAlphas(zeros());
+          setActive(-1, "none");
+          return;
+        }
+
+        // Front-most zone, with hysteresis so a head parked between two zones
+        // doesn't flip focus back and forth on sub-pixel facing jitter.
+        let front = -1;
+        let frontFacing = TOUCH_FACING_MIN;
         for (let i = 0; i < ZONE_COUNT; i++) {
-          const zs = zoneScreen[i];
-          if (zs.facing < FACING_MIN) continue; // back-facing → un-hoverable
-          const dx = cursor.x - zs.x;
-          const dy = cursor.y - zs.y;
-          const dist = Math.hypot(dx, dy);
-          const score = 1 - smoothstep(HIT_INNER_FACTOR * zs.rEdgePx, zs.rEdgePx, dist);
-          if (score >= bestScore) {
-            bestScore = score;
-            bestZone = i;
+          if (zoneScreen[i].facing > frontFacing) {
+            frontFacing = zoneScreen[i].facing;
+            front = i;
           }
         }
+        if (
+          touchLatched >= 0 &&
+          front !== touchLatched &&
+          zoneScreen[touchLatched].facing >= TOUCH_FACING_MIN &&
+          frontFacing < zoneScreen[touchLatched].facing + TOUCH_FACING_HYSTERESIS
+        ) {
+          front = touchLatched; // challenger didn't clear the margin
+        }
+
+        // Commit only once the head has SETTLED. During a flick the zones still
+        // glow as they sweep past, but the panel stays closed rather than
+        // strobing a different project every few frames.
+        if (front !== touchCandidate) {
+          touchCandidate = front;
+          touchCandidateSince = now;
+        }
+        const settled = yawSpeed < TOUCH_SETTLE_SPEED;
+        if (settled && now - touchCandidateSince >= TOUCH_ZONE_SETTLE_MS) {
+          touchLatched = front;
+        }
+
+        const committed = settled && touchLatched >= 0 && touchLatched === front;
+        const targets = zeros();
+        if (committed) {
+          // Selected: full glow, same as a desktop hover.
+          targets[touchLatched] = 1;
+        } else {
+          // In motion: facing-driven shimmer so the user can see what's coming.
+          for (let i = 0; i < ZONE_COUNT; i++) {
+            targets[i] =
+              IDLE_ALPHA * smoothstep(FACING_MIN, IDLE_FACING_FULL, zoneScreen[i].facing);
+          }
+        }
+        setZoneAlphas(targets);
+        // "tap" opens the panel; "idle" keeps it closed while orbit terms still
+        // track the zone the head is turning toward.
+        setActive(committed ? touchLatched : front, committed ? "tap" : "idle");
+        return;
       }
+
+      // Hover hit-test — argmax score over front-facing zones (shared with the
+      // touch tap resolve so a finger and a cursor agree on zone bounds).
+      const bestZone = cursor.inside
+        ? hitTestZone(cursor.x, cursor.y, zoneScreen)
+        : -1;
 
       // Resolve the ACTIVE zone. Goal: once a zone is focused, moving to its
       // panel must not flip focus to a neighbour zone the cursor merely grazes.

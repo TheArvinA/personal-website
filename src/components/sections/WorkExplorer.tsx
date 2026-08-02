@@ -13,7 +13,12 @@ import {
   EXPLORE_ENGAGE_BAND_VH,
   EXPLORE_INERT_THRESHOLD,
   FACING_MIN,
+  DRAG_AXIS_THRESHOLD_PX,
+  DRAG_AXIS_RATIO,
+  TAP_MAX_MOVE_PX,
+  TAP_MAX_DURATION_MS,
 } from "@/lib/interactionTuning";
+import { hitTestZone, TOUCH_HIT_RADIUS_SCALE } from "@/lib/zoneHitTest";
 import type { Project } from "@/lib/projectsData";
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -40,8 +45,14 @@ const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 export function WorkExplorer({ projects }: { projects: Project[] }) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const touchSurfaceRef = useRef<HTMLDivElement>(null);
   const rectRef = useRef({ x: 0, y: 0, w: 0, h: 0 });
   const [engaged, setEngaged] = useState(false);
+  // Published by HeadLayer from `(pointer: coarse)`. False during SSR and the
+  // first client render, so the markup matches on hydration and only flips once
+  // the capability check has run.
+  const isTouch = useInteractionStore((s) => s.isTouch);
+  const hasTouchInteracted = useInteractionStore((s) => s.hasTouchInteracted);
   // Set on the client after mount so SSR and first client render agree (no
   // hydration mismatch when `?debugzones` is present).
   const [debug, setDebug] = useState(false);
@@ -125,9 +136,124 @@ export function WorkExplorer({ projects }: { projects: Project[] }) {
     };
   }, []);
 
-  // Pointer + rect listeners live ONLY while engaged (no leaks off-explore).
+  // Touch drag-to-rotate. Lives only while engaged AND on a coarse pointer, so
+  // desktop is completely untouched by this path.
+  //
+  // The hard part is coexisting with page scroll: the stage is 100vh of sticky
+  // content the user must be able to scroll THROUGH. Two mechanisms cooperate —
+  //  1. `touch-action: pan-y` on the capture surface tells the browser up front
+  //     that vertical panning belongs to the page and horizontal does not, so
+  //     the compositor never steals a horizontal drag from us.
+  //  2. An axis-intent check: the gesture stays uncommitted until the finger has
+  //     travelled DRAG_AXIS_THRESHOLD_PX, then commits to "x" (we claim it and
+  //     preventDefault) or "y" (we ignore it entirely and the page scrolls).
+  //     Once committed the axis is locked for the rest of the gesture, so a
+  //     slightly diagonal swipe can't oscillate between rotating and scrolling.
+  //
+  // Listeners are attached natively rather than via React props because
+  // preventDefault requires `{ passive: false }`, which React's synthetic
+  // touchmove does not give us.
   useEffect(() => {
-    if (!engaged) return;
+    const el = touchSurfaceRef.current;
+    if (!engaged || !isTouch || !el) return;
+
+    const store = useInteractionStore.getState();
+    const { drag } = store;
+
+    let axis: "undecided" | "x" | "y" = "undecided";
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let lastY = 0;
+    let startedAt = 0;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return; // ignore pinch/multi-touch
+      const t = e.touches[0];
+      axis = "undecided";
+      startX = lastX = t.clientX;
+      startY = lastY = t.clientY;
+      startedAt = performance.now();
+      drag.dx = 0;
+      drag.dy = 0;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+
+      if (axis === "undecided") {
+        const totalX = Math.abs(t.clientX - startX);
+        const totalY = Math.abs(t.clientY - startY);
+        if (Math.hypot(totalX, totalY) < DRAG_AXIS_THRESHOLD_PX) return;
+        axis = totalX > totalY * DRAG_AXIS_RATIO ? "x" : "y";
+        if (axis === "x") {
+          // Claiming the gesture counts as interaction: stop the idle turntable
+          // and clear any previous tap-dismissal.
+          store.setTouchInteracted(true);
+          store.setTouchDismissed(false);
+          drag.active = true;
+        }
+        // Re-baseline so the threshold travel isn't applied as one jump.
+        lastX = t.clientX;
+        lastY = t.clientY;
+      }
+
+      if (axis !== "x") return; // vertical / undecided → page keeps scrolling
+
+      e.preventDefault();
+      drag.dx += t.clientX - lastX;
+      drag.dy += t.clientY - lastY;
+      lastX = t.clientX;
+      lastY = t.clientY;
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const wasDragging = axis === "x";
+      drag.active = false;
+      axis = "undecided";
+      if (wasDragging) return; // a drag, not a tap — inertia takes over
+
+      // Tap resolve: a short, near-stationary touch. Hitting a front-facing zone
+      // reveals it; missing every zone dismisses the panel (the touch equivalent
+      // of moving the cursor off the head).
+      const t = e.changedTouches[0];
+      if (!t) return;
+      const moved = Math.hypot(t.clientX - startX, t.clientY - startY);
+      const elapsed = performance.now() - startedAt;
+      if (moved > TAP_MAX_MOVE_PX || elapsed > TAP_MAX_DURATION_MS) return;
+
+      store.setTouchInteracted(true);
+      const hit = hitTestZone(
+        t.clientX,
+        t.clientY,
+        useInteractionStore.getState().zoneScreen,
+        TOUCH_HIT_RADIUS_SCALE
+      );
+      store.setTouchDismissed(hit < 0);
+    };
+
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+      drag.dx = 0;
+      drag.dy = 0;
+      drag.active = false;
+    };
+  }, [engaged, isTouch]);
+
+  // Pointer + rect listeners live ONLY while engaged (no leaks off-explore).
+  // Skipped on touch: `pointermove` fires once per tap there, which would leave
+  // a phantom cursor parked on the head driving the desktop hover resolve.
+  useEffect(() => {
+    if (!engaged || isTouch) return;
     const setCursor = useInteractionStore.getState().setCursor;
 
     publishStageRect();
@@ -155,7 +281,22 @@ export function WorkExplorer({ projects }: { projects: Project[] }) {
       const c = useInteractionStore.getState().cursor;
       setCursor(c.x, c.y, false);
     };
-  }, [engaged, publishStageRect]);
+  }, [engaged, isTouch, publishStageRect]);
+
+  // The stage rect still has to be published on touch (the projector and the
+  // orbit/debug overlays are all stage-local), and the desktop effect above no
+  // longer runs to do it.
+  useEffect(() => {
+    if (!engaged || !isTouch) return;
+    publishStageRect();
+    const onScrollOrResize = () => publishStageRect();
+    window.addEventListener("scroll", onScrollOrResize, { passive: true });
+    window.addEventListener("resize", onScrollOrResize);
+    return () => {
+      window.removeEventListener("scroll", onScrollOrResize);
+      window.removeEventListener("resize", onScrollOrResize);
+    };
+  }, [engaged, isTouch, publishStageRect]);
 
   return (
     <section
@@ -192,12 +333,37 @@ export function WorkExplorer({ projects }: { projects: Project[] }) {
       >
         <div
           ref={stageRef}
-          className="sticky top-0 h-screen w-full overflow-hidden"
+          // h-svh (not h-screen/100vh) so the sticky stage matches the VISIBLE
+          // viewport on mobile. With 100vh the bottom of the stage — where the
+          // mobile project panel is anchored — sits behind the browser chrome.
+          className="sticky top-0 h-svh w-full overflow-hidden"
         >
-          {/* Bottom-edge hint line (copy TBD by Arvin — placeholder). */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-10 flex justify-center">
+          {/* Touch drag surface. Sits BELOW the orbit terms (z-20) and the panel
+              (z-30) so taps on the panel still reach the link, and only exists on
+              coarse-pointer devices so desktop hit-testing is unaffected.
+              `touch-action: pan-y` hands vertical scrolling to the page up front;
+              the handler claims only horizontal drags. */}
+          {isTouch && (
+            <div
+              ref={touchSurfaceRef}
+              className="absolute inset-0 z-10"
+              style={{ touchAction: "pan-y" }}
+              aria-hidden
+            />
+          )}
+
+          {/* Bottom-edge hint line. Fades out on touch once the user has
+              actually dragged or tapped — the cue has done its job by then and
+              would otherwise collide with the bottom-anchored panel. */}
+          <div
+            className={`pointer-events-none absolute inset-x-0 bottom-10 flex justify-center px-6 text-center transition-opacity duration-500 ${
+              isTouch && hasTouchInteracted ? "opacity-0" : "opacity-100"
+            }`}
+          >
             <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-mute">
-              Move your cursor — the head responds
+              {isTouch
+                ? "Drag to turn the head — projects surface as they face you"
+                : "Move your cursor — the head responds"}
             </span>
           </div>
 

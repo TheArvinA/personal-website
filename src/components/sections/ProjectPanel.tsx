@@ -115,15 +115,20 @@ function wrapperClass(side: Side): string {
   // Larger horizontal insets on wider screens pull the panel in toward the
   // middle of the stage (closer to the head) instead of hugging the edge.
   const base =
-    "pointer-events-none absolute inset-0 z-30 flex px-6 md:px-12 lg:px-[8vw] xl:px-[11vw]";
+    "pointer-events-none absolute inset-0 z-30 flex px-4 sm:px-6 md:px-12 lg:px-[8vw] xl:px-[11vw]";
   if (side === "left") return `${base} items-center justify-start`;
   if (side === "right") return `${base} items-center justify-end`;
-  return `${base} items-end justify-center pb-8 md:pb-12`;
+  // Bottom (phone) mode: a sheet anchored to the bottom edge, clearing the home
+  // indicator / gesture bar via the safe-area inset.
+  return `${base} items-end justify-center pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:pb-12`;
 }
 
 function panelBoxClass(side: Side): string {
   return side === "bottom"
-    ? "pointer-events-auto w-full max-w-[560px]"
+    ? // Height-capped so the panel reads as a sheet over the lower part of the
+      // head rather than swallowing the whole stage on a short phone viewport.
+      // The head stays visible and draggable above it.
+      "pointer-events-auto w-full max-w-[560px] max-h-[46svh] overflow-y-auto"
     : "pointer-events-auto w-[clamp(320px,28vw,460px)]";
 }
 
@@ -144,7 +149,7 @@ function PanelContent({ project }: { project: Project }) {
         </div>
       </div>
 
-      <h3 className="mt-6 text-3xl md:text-4xl leading-[0.95] tracking-[-0.03em] font-light">
+      <h3 className="mt-4 sm:mt-6 text-2xl sm:text-3xl md:text-4xl leading-[0.95] tracking-[-0.03em] font-light">
         {project.pre && <>{project.pre} </>}
         <span className="font-serif italic text-turquoise">{project.accent}</span>
         {project.post && <> {project.post}</>}
@@ -154,11 +159,13 @@ function PanelContent({ project }: { project: Project }) {
         {project.tagline}
       </p>
 
-      <p className="mt-4 text-sm md:text-[15px] text-smoke-dim leading-[1.6]">
+      {/* Clamped on phones so the sheet stays short enough to leave the head
+          visible and draggable above it; full text from sm up. */}
+      <p className="mt-4 text-sm md:text-[15px] text-smoke-dim leading-[1.6] line-clamp-4 sm:line-clamp-none">
         {project.description}
       </p>
 
-      <div className="mt-6 grid grid-cols-3 gap-3">
+      <div className="mt-5 sm:mt-6 grid grid-cols-3 gap-3">
         {project.metrics.map((m) => (
           <div key={m.label} className="border-l border-white/10 pl-2.5">
             <div className="font-serif italic text-lg md:text-xl text-smoke">{m.value}</div>
@@ -169,7 +176,7 @@ function PanelContent({ project }: { project: Project }) {
         ))}
       </div>
 
-      <div className="mt-6 flex flex-wrap gap-2">
+      <div className="mt-4 sm:mt-6 flex flex-wrap gap-2">
         {project.stack.map((tech) => (
           <span
             key={tech}
@@ -180,7 +187,7 @@ function PanelContent({ project }: { project: Project }) {
         ))}
       </div>
 
-      <div className="mt-6 flex items-center border-t border-white/10 pt-5">
+      <div className="mt-5 sm:mt-6 flex items-center border-t border-white/10 pt-4 sm:pt-5">
         {isLive ? (
           <span className="inline-flex items-center gap-2 text-[11px] uppercase tracking-[0.22em] text-turquoise">
             View project
@@ -222,7 +229,7 @@ function PanelContent({ project }: { project: Project }) {
       transition: { duration: PANEL_CONTENT_OUT_DURATION, ease: EASE_OUT_EXPO },
     },
     className:
-      "block rounded-card border border-white/10 bg-onyx-deep/85 backdrop-blur-xl p-6 md:p-8 shadow-2xl shadow-black/40 transition-colors",
+      "block rounded-card border border-white/10 bg-onyx-deep/85 backdrop-blur-xl p-5 sm:p-6 md:p-8 shadow-2xl shadow-black/40 transition-colors",
   };
 
   if (isLive) {

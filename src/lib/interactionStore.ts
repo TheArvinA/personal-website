@@ -22,6 +22,21 @@ import { ZONE_COUNT } from "@/lib/regions";
 export type ExploreMode = "scroll" | "explore";
 export type ActiveSource = "none" | "hover" | "tap" | "idle";
 
+/**
+ * Touch drag accumulator (Phase 6). WorkExplorer's touch handlers ADD raw
+ * pixel deltas here; ParticleHead consumes and zeroes them each frame, turning
+ * them into yaw/pitch offsets on the same `steerYaw`/`steerPitch` accumulators
+ * the desktop cursor steering drives. Mutated in place — never through set().
+ */
+export interface DragState {
+  /** Unconsumed horizontal drag since the last frame (px). */
+  dx: number;
+  /** Unconsumed vertical drag since the last frame (px). */
+  dy: number;
+  /** True while a finger is down and the gesture has been claimed as a rotate. */
+  active: boolean;
+}
+
 export interface ZoneScreen {
   x: number; // projected screen-x (viewport px, == canvas px)
   y: number; // projected screen-y
@@ -59,11 +74,25 @@ interface InteractionState {
    *  though `activeZone` is set to the front-most idle zone. Any real input clears
    *  it, handing steering straight back to the user with no snap. */
   idleActive: boolean;
+  /** True when the primary input is a finger (`(pointer: coarse)`), published
+   *  by HeadLayer on mount/resize. Switches the explore stage from cursor
+   *  steering + hover hit-testing to drag steering + front-facing resolve. */
+  isTouch: boolean;
+  /** Set once the touch user first drags or taps the head. Before this the idle
+   *  turntable runs as the discovery cue (panel closed, same as desktop); after
+   *  it, the front-facing zone drives the panel. */
+  hasTouchInteracted: boolean;
   setExploreTarget: (v: number) => void;
   setCursor: (x: number, y: number, inside: boolean) => void;
   setActive: (zone: number, source: ActiveSource) => void;
   setHoverLock: (v: boolean) => void;
   setIdleActive: (v: boolean) => void;
+  /** Set by a tap that misses every zone — the touch equivalent of moving the
+   *  cursor off the head. Suppresses the panel until the next drag. */
+  touchDismissed: boolean;
+  setIsTouch: (v: boolean) => void;
+  setTouchInteracted: (v: boolean) => void;
+  setTouchDismissed: (v: boolean) => void;
 
   // --- non-reactive scratch (mutate in place, read via getState()) ---
   /** Written by the ZoneProjector (R3F useFrame), read by the director + orbit terms. */
@@ -73,6 +102,13 @@ interface InteractionState {
   /** Current blended explore weight, written by ParticleHead each frame; the
    *  director reads it to gate glow (no glow while exploreWeight is tiny). */
   exploreWeight: number;
+  /** Unconsumed touch drag (px) + gesture-active flag. Written by WorkExplorer's
+   *  touch handlers, drained by ParticleHead each frame. */
+  drag: DragState;
+  /** Magnitude of the head's yaw change last frame (rad/s), written by
+   *  ParticleHead. The director reads it so a fast spin suppresses the panel and
+   *  the panel only commits once the head settles. */
+  yawSpeed: number;
 }
 
 function makeZoneScreen(): ZoneScreen[] {
@@ -91,6 +127,9 @@ export const useInteractionStore = create<InteractionState>((set) => ({
   activeSource: "none",
   hoverLock: false,
   idleActive: false,
+  isTouch: false,
+  hasTouchInteracted: false,
+  touchDismissed: false,
 
   setExploreTarget: (v: number) =>
     set((prev) => (prev.exploreTarget === v ? prev : { exploreTarget: v })),
@@ -115,8 +154,20 @@ export const useInteractionStore = create<InteractionState>((set) => ({
   setIdleActive: (v) =>
     set((prev) => (prev.idleActive === v ? prev : { idleActive: v })),
 
+  setIsTouch: (v) => set((prev) => (prev.isTouch === v ? prev : { isTouch: v })),
+
+  setTouchInteracted: (v) =>
+    set((prev) =>
+      prev.hasTouchInteracted === v ? prev : { hasTouchInteracted: v }
+    ),
+
+  setTouchDismissed: (v) =>
+    set((prev) => (prev.touchDismissed === v ? prev : { touchDismissed: v })),
+
   // Non-reactive scratch — never written through set().
   zoneScreen: makeZoneScreen(),
   stageRect: { x: 0, y: 0, w: 0, h: 0 },
   exploreWeight: 0,
+  drag: { dx: 0, dy: 0, active: false },
+  yawSpeed: 0,
 }));

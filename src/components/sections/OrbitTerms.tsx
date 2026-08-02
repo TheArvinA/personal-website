@@ -12,9 +12,13 @@ import {
   ORBIT_FLOAT_FREQ_MIN,
   ORBIT_FLOAT_FREQ_RANGE,
   ORBIT_TERM_MAX,
+  ORBIT_TERM_MAX_MOBILE,
   ORBIT_RING_RADIUS_FACTOR,
   ORBIT_RING_RADIUS_MIN,
   ORBIT_RING_RADIUS_MAX,
+  ORBIT_RING_RADIUS_MIN_MOBILE,
+  ORBIT_RING_RADIUS_MAX_MOBILE,
+  ORBIT_FLOAT_AMP_MOBILE,
   ORBIT_TERM_BASE_OPACITY,
   ORBIT_TERM_ALPHA_BOOST,
   ORBIT_MAX_DT,
@@ -61,15 +65,19 @@ const hash = (i: number, seed: number) => {
  */
 export function OrbitTerms({ projects }: { projects: Project[] }) {
   const activeZone = useInteractionStore((s) => s.activeZone);
+  const isTouch = useInteractionStore((s) => s.isTouch);
 
   const project =
     activeZone >= 0
       ? projects.find((p) => p.zone === activeZone)
       : undefined;
 
+  // Fewer chips on a phone — six of them around a phone-sized head is an
+  // unreadable pile, and the ring has far less room to spread them out.
+  const maxTerms = isTouch ? ORBIT_TERM_MAX_MOBILE : ORBIT_TERM_MAX;
   const labels = useMemo(
-    () => (project ? project.stack.slice(0, ORBIT_TERM_MAX) : []),
-    [project]
+    () => (project ? project.stack.slice(0, maxTerms) : []),
+    [project, maxTerms]
   );
 
   const spanRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -113,6 +121,8 @@ export function OrbitTerms({ projects }: { projects: Project[] }) {
 
     const getInteraction = useInteractionStore.getState;
     const getScroll = useScrollStore.getState;
+    // Smaller drift to match the tighter mobile ring.
+    const floatAmp = isTouch ? ORBIT_FLOAT_AMP_MOBILE : ORBIT_FLOAT_AMP;
 
     let raf = 0;
     const start = performance.now();
@@ -141,8 +151,8 @@ export function OrbitTerms({ projects }: { projects: Project[] }) {
 
       const radius = clamp(
         zs.rEdgePx * ORBIT_RING_RADIUS_FACTOR,
-        ORBIT_RING_RADIUS_MIN,
-        ORBIT_RING_RADIUS_MAX
+        isTouch ? ORBIT_RING_RADIUS_MIN_MOBILE : ORBIT_RING_RADIUS_MIN,
+        isTouch ? ORBIT_RING_RADIUS_MAX_MOBILE : ORBIT_RING_RADIUS_MAX
       );
       const opacity =
         clamp(alpha * ORBIT_TERM_ALPHA_BOOST, 0, 1) * ORBIT_TERM_BASE_OPACITY;
@@ -156,8 +166,8 @@ export function OrbitTerms({ projects }: { projects: Project[] }) {
         // independent 2D float so they hover in place (repulsion does the rest).
         const theta = i * (TWO_PI / n) + s.angOff[i] + ORBIT_SPEED * t;
         const r = radius * s.radScale[i];
-        const floatX = Math.sin(t * s.fFreqX[i] + s.fPhaseX[i]) * ORBIT_FLOAT_AMP;
-        const floatY = Math.cos(t * s.fFreqY[i] + s.fPhaseY[i]) * ORBIT_FLOAT_AMP;
+        const floatX = Math.sin(t * s.fFreqX[i] + s.fPhaseX[i]) * floatAmp;
+        const floatY = Math.cos(t * s.fFreqY[i] + s.fPhaseY[i]) * floatAmp;
         const baseX = ax + r * Math.cos(theta) + floatX;
         const baseY = ay + r * Math.sin(theta) + floatY;
 
@@ -197,7 +207,7 @@ export function OrbitTerms({ projects }: { projects: Project[] }) {
     return () => cancelAnimationFrame(raf);
     // Re-run (and reset spring state) whenever the active zone or label count
     // changes — i.e. whenever a new label set is shown.
-  }, [activeZone, n]);
+  }, [activeZone, n, isTouch]);
 
   if (!project || n === 0) return null;
 
